@@ -1,6 +1,57 @@
 
 import json
+import random
+import re
+
 from openai import OpenAI
+
+
+LENGTHS = ["6 to 10 words", "15 to 20 words", "30 to 40 words"]  # change the word ranges here
+
+TONES = {
+    "humor": "Use light, kind humor. Never joke about the author.",
+    "punchy": "Be short, casual and to the point.",
+    "agree": "Agree with one specific point and say why.",
+    "insight": "Add a new angle or practical insight.",
+    "encourage": "Encourage the author about their next step.",
+    "congrats": "Congratulate the author on the specific achievement.",
+}
+
+
+SEPARATOR = r"(?m)^[ \t]*(?:-{3,}|Feed post)[ \t\r]*$"
+
+
+def clean_post(text):
+    """Remove links and hashtags that only waste tokens."""
+    text = re.sub(r"\[View [^\]]*\]\([^)]*\)", "", text)  # profile and image links
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)  # keep link text only
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"(?<!\w)#\w+", "", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def split_posts(content):
+    """A new post starts after a line that is only --- or Feed post."""
+    cleaned = (clean_post(part) for part in re.split(SEPARATOR, content))
+    return [post for post in cleaned if post]
+
+
+def shuffled_cycle(items, count):
+    """Random order, and every item appears once before any repeats."""
+    result = []
+    while len(result) < count:
+        result += random.sample(items, len(items))
+    return result[:count]
+
+
+def build_style_plan(count=50):
+    lengths = shuffled_cycle(LENGTHS, count)
+    tones = shuffled_cycle(list(TONES), count)
+    return "\n".join(
+        f"Post {n}: {length}. {TONES[tone]}"
+        for n, (length, tone) in enumerate(zip(lengths, tones), start=1)
+    )
 
 
 # Define the structure we expect OpenAI to return.
@@ -39,6 +90,11 @@ def generate_comments(
     pasted_content
 ):
     client = OpenAI(api_key=api_key)
+    posts = split_posts(pasted_content)
+    style_plan = build_style_plan(len(posts))
+    pasted_content = "\n\n".join(
+        f"=== POST {n} ===\n{post}" for n, post in enumerate(posts, start=1)
+    )
 
     instructions = f"""
 You are a LinkedIn comment writing assistant.
@@ -48,6 +104,19 @@ ROLE DEFINITION:
 
 SKILLS AND WRITING INSTRUCTIONS:
 {skills_instructions}
+
+STYLE PLAN (length and tone for each post number):
+{style_plan}
+
+STYLE RULES:
+- Write like a real person typing a quick comment, not like an AI.
+- Sometimes use contractions and common short forms such as it's, you're, congrats, tbh or imo. Not in every comment, and go easy on posts with hard news.
+- Vary how comments open. Do not use dashes to join ideas and do not use exclamation marks.
+- The content is already split at the === POST n === markers. Write exactly one comment per marker and never merge or split posts.
+- Follow the word count for each post. It overrides any other length guidance.
+- Congratulate only when the post shares an achievement or good news.
+- Never use humor on posts about loss, layoffs, illness or other hard news.
+- If the planned tone does not fit a post, use the agree or insight tone.
 
 TASK:
 The user will provide copied text from a LinkedIn page.
@@ -97,5 +166,10 @@ PASTED LINKEDIN PAGE CONTENT:
     )
 
     result = json.loads(response.output_text)
+
+    # Models sometimes ignore punctuation rules, so enforce them here
+    for post in result["posts"]:
+        comment = re.sub(r"\s*[—–]\s*|\s+-+\s+", ", ", post["comment"])
+        post["comment"] = re.sub(r"!+", ".", comment)
 
     return result["posts"]

@@ -1,27 +1,22 @@
-
 import os
+import random
+from urllib.parse import quote_plus
+import hmac
+
+
 import streamlit as st
 
-from ai_engine import generate_comments
+from ai_engine import generate_comments, split_posts
 
 
-# -----------------------------
-# PAGE SETTINGS
-# -----------------------------
+st.set_page_config(page_title="Comment Studio", page_icon="💬", layout="wide")
 
-st.set_page_config(
-    page_title="LinkedIn Comment Generator",
-    page_icon="💬",
-    layout="wide"
-)
+password = st.text_input("Password", type="password")
+expected = st.secrets.get("APP_PASSWORD", "")
 
-st.title("💬 LinkedIn Comment Generator")
-
-st.caption(
-    "Paste LinkedIn page content and generate thoughtful comments "
-    "for each detected post."
-)
-
+if not expected or not hmac.compare_digest(password.encode(), expected.encode()):
+    st.info("Enter the password to use this app.")
+    st.stop()
 
 # -----------------------------
 # DEFAULT INSTRUCTIONS
@@ -45,6 +40,7 @@ DEFAULT_SKILLS = """
 - Do not repeat the entire post.
 - Do not add hashtags.
 - Use professional but conversational English.
+- Sound like a real person. Short forms are fine now and then.
 """
 
 
@@ -62,150 +58,116 @@ def get_api_key():
 api_key = get_api_key()
 
 
-# -----------------------------
-# SIDEBAR SETTINGS
-# -----------------------------
+KEYWORDS = [
+    "Product onboarding", "User activation", "Build in public", "SaaS growth",
+    "Founder lessons", "Customer trust", "Remote work", "AI at work",
+    "Leadership", "Career growth",
+]
+EXAMPLE = (
+    "The best onboarding experiences don't start with a product tour. "
+    "They start with one small win.\n\n---\n\n"
+    "Sharing the messy middle builds more trust than sharing only polished milestones."
+)
 
-with st.sidebar:
-    st.header("⚙️ AI Settings")
+st.session_state.setdefault("keywords", KEYWORDS[:4])
+st.session_state.setdefault("current", 0)
 
-    model = st.text_input(
-        "OpenAI Model",
-        value="gpt-6.3-astra",
-        help="Change this if your API account does not have access to this model."
+
+def shuffle():
+    st.session_state["keywords"] = random.sample(KEYWORDS, 4)
+
+
+def use_example():
+    st.session_state["pasted"] = EXAMPLE
+
+
+def move(step):
+    st.session_state["current"] += step
+
+
+# Header and role definition
+title_col, role_col = st.columns([3, 1], vertical_alignment="center")
+title_col.title("Comment Studio")
+
+with role_col.popover("👤 Role definition", use_container_width=True):
+    role_definition = st.text_area("Role", value=DEFAULT_ROLE.strip(), height=130)
+    skills_instructions = st.text_area("Writing instructions", value=DEFAULT_SKILLS.strip(), height=220)
+    model = st.text_input("OpenAI model", value="gpt-5.6-luna")
+
+# Keywords: each one opens a LinkedIn post search
+chips = st.columns(5)
+for column, word in zip(chips, st.session_state["keywords"]):
+    url = "https://www.linkedin.com/search/results/content/?keywords=" + quote_plus(word)
+    column.link_button("# " + word, url, use_container_width=True)
+chips[4].button("🔄 Shuffle", on_click=shuffle, use_container_width=True)
+
+left, right = st.columns(2, gap="medium")
+
+with left.container(border=True):
+    st.subheader("Pasted posts")
+    st.button("Use example", on_click=use_example)
+    pasted_content = st.text_area(
+        "Pasted posts",
+        key="pasted",
+        height=320,
+        placeholder="Paste LinkedIn posts here. Separate them with --- or Feed post on its own line.",
+        label_visibility="collapsed",
     )
+    generate = st.button("✨ Generate comments", type="primary", use_container_width=True)
+    preview = split_posts(pasted_content)
+    st.caption(f"{len(preview)} posts detected")
 
-    st.caption(
-        "Your role and writing instructions can be changed "
-        "whenever you need."
-    )
+    with st.expander("Preview separated posts"):
+        for n, text in enumerate(preview, start=1):
+            st.markdown(f"**Post {n}**")
+            st.text(text)
 
+with right.container(border=True):
+    st.subheader("Generated comments")
 
-# -----------------------------
-# ROLE DEFINITION
-# -----------------------------
+    if generate:
+        if not api_key:
+            st.error("OpenAI API key not found. Add OPENAI_API_KEY to your secrets.")
+        elif not pasted_content.strip():
+            st.warning("Please paste some LinkedIn content first.")
+        elif not role_definition.strip() or not skills_instructions.strip():
+            st.warning("Please fill in Role definition and Writing instructions.")
+        elif len(pasted_content) > 50000:
+            st.warning("The content is too long. Please split it into smaller batches.")
+        else:
+            try:
+                with st.spinner("Writing comments..."):
+                    st.session_state["generated_posts"] = generate_comments(
+                        api_key=api_key,
+                        model=model,
+                        role_definition=role_definition,
+                        skills_instructions=skills_instructions,
+                        pasted_content=pasted_content,
+                    )
+                st.session_state["current"] = 0
+            except Exception as error:
+                st.error("Something went wrong while generating comments.")
+                st.exception(error)
 
-st.subheader("1. Role Definition")
-
-role_definition = st.text_area(
-    "Tell AI what role to adopt",
-    value=DEFAULT_ROLE,
-    height=130
-)
-
-
-# -----------------------------
-# SKILLS / INSTRUCTIONS
-# -----------------------------
-
-st.subheader("2. Skills / Instructions")
-
-skills_instructions = st.text_area(
-    "Tell AI how to write the comments",
-    value=DEFAULT_SKILLS,
-    height=220
-)
-
-
-# -----------------------------
-# LINKEDIN INPUT
-# -----------------------------
-
-st.subheader("3. Paste LinkedIn Page Content")
-
-pasted_content = st.text_area(
-    "Paste the copied content here",
-    placeholder=(
-        "Copy the LinkedIn page content and paste it here. "
-        "It can contain multiple posts."
-    ),
-    height=300
-)
-
-st.caption(
-    "Tip: You can paste multiple LinkedIn posts together. "
-    "The AI will try to identify each post and keep the original order."
-)
-
-
-# -----------------------------
-# GENERATE COMMENTS
-# -----------------------------
-
-if st.button("✨ Generate Comments", type="primary", use_container_width=True):
-
-    if not api_key:
-        st.error(
-            "OpenAI API key not found. Please configure "
-            "OPENAI_API_KEY in your secrets."
-        )
-
-    elif not pasted_content.strip():
-        st.warning("Please paste some LinkedIn content first.")
-
-    elif not role_definition.strip():
-        st.warning("Please provide a Role Definition.")
-
-    elif not skills_instructions.strip():
-        st.warning("Please provide Skills / Instructions.")
-
-    elif len(pasted_content) > 50000:
-        st.warning(
-            "Your pasted content is very long. "
-            "Please split it into smaller batches."
-        )
-
-    else:
-        try:
-            with st.spinner(
-                "AI is detecting posts and generating comments..."
-            ):
-                posts = generate_comments(
-                    api_key=api_key,
-                    model=model,
-                    role_definition=role_definition,
-                    skills_instructions=skills_instructions,
-                    pasted_content=pasted_content
-                )
-
-            st.session_state["generated_posts"] = posts
-
-        except Exception as error:
-            st.error("Something went wrong while generating comments.")
-            st.exception(error)
-
-
-# -----------------------------
-# DISPLAY RESULTS
-# -----------------------------
-
-if "generated_posts" in st.session_state:
-
-    posts = st.session_state["generated_posts"]
-
-    st.divider()
-    st.subheader("4. Generated Comments")
-
-    st.success(
-        f"AI detected {len(posts)} post(s) and generated "
-        f"{len(posts)} comment(s)."
-    )
+    posts = st.session_state.get("generated_posts")
 
     if not posts:
-        st.warning(
-            "No posts were detected. Try pasting the content again."
-        )
+        st.info("Your comments will appear here.")
+    else:
+        i = st.session_state["current"]
+        post = posts[i]
+        st.caption(f"Comment {i + 1} of {len(posts)}")
+        # st.code has a built-in copy button in its top right corner
+        st.code(post["comment"], language=None, wrap_lines=True)
 
-    for index, post in enumerate(posts):
-
-        st.markdown(f"### Comment {index + 1} for Post {post['post_number']}")
-
-        with st.expander("View detected post excerpt"):
+        with st.expander("View original post excerpt"):
             st.write(post["post_excerpt"])
 
-        st.code(
-            post["comment"],
-            language=None
-        )
+        previous_col, next_col = st.columns(2)
+        previous_col.button("‹ Previous", on_click=move, args=(-1,), disabled=i == 0, use_container_width=True)
+        next_col.button("Next ›", on_click=move, args=(1,), disabled=i == len(posts) - 1, use_container_width=True)
 
-        st.divider()
+        with st.expander("Copy all comments"):
+            st.code("\n\n".join(p["comment"] for p in posts), language=None, wrap_lines=True)
+
+st.caption("Review each draft before posting. Nothing is posted automatically.")
